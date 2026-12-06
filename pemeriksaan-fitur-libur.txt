@@ -1,0 +1,242 @@
+﻿========== .\app\Http\Controllers\AttendanceQrController.php ==========
+<?php
+
+namespace App\Http\Controllers;
+
+use App\Models\Student;
+use App\Models\StudentAttendance;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
+
+class AttendanceQrController extends Controller
+{
+    public function scanner(Request $request)
+    {
+        $mode = $request->query('mode', 'berangkat');
+
+        if (!in_array($mode, ['berangkat', 'pulang'], true)) {
+            $mode = 'berangkat';
+        }
+
+        return view('qr.attendance-scanner', compact('mode'));
+    }
+
+    public function scan(Request $request, string $token)
+    {
+        $mode = $request->query('mode', 'berangkat');
+
+        if (!in_array($mode, ['berangkat', 'pulang'], true)) {
+            $mode = 'berangkat';
+        }
+
+        $student = Student::where('qr_code', $token)->first();
+
+        if (!$student) {
+            return redirect('/absensi-siswa')
+                ->with('error', 'QR siswa tidak ditemukan atau tidak valid.');
+        }
+
+        $now = now();
+
+        $message = '';
+        $type = 'success';
+
+        DB::transaction(function () use (
+            $student,
+            $mode,
+            $now,
+            &$message,
+            &$type
+        ) {
+            $attendance = StudentAttendance::where('student_id', $student->id)
+                ->whereDate('date', today())
+                ->lockForUpdate()
+                ->first();
+
+            if ($mode === 'berangkat') {
+
+                if (!$attendance) {
+                    $attendance = new StudentAttendance();
+
+                    $attendance->student_id = $student->id;
+                    $attendance->date = today();
+                    $attendance->status = 'Hadir';
+                    $attendance->check_in = $now->format('H:i:s');
+                    $attendance->check_out = null;
+                    $attendance->note = 'Berangkat melalui QR Web';
+
+                    $attendance->save();
+
+                    $message =
+                        'Berangkat ' . $student->name .
+                        ' tercatat pukul ' .
+                        $attendance->check_in;
+
+                    return;
+                }
+
+                if (empty($attendance->check_in)) {
+
+                    $attendance->status = 'Hadir';
+                    $attendance->check_in = $now->format('H:i:s');
+                    $attendance->save();
+
+                    $message =
+                        'Berangkat ' . $student->name .
+                        ' tercatat pukul ' .
+                        $attendance->check_in;
+
+                    return;
+                }
+
+                $message =
+                    'Jam masuk ' . $student->name .
+                    ' sudah tercatat pukul ' .
+                    $attendance->check_in;
+
+                return;
+            }
+
+            if (!$attendance) {
+
+                $type = 'error';
+
+                $message =
+                    $student->name .
+                    ' belum melakukan scan berangkat.';
+
+                return;
+            }
+
+            if (empty($attendance->check_in)) {
+
+                $type = 'error';
+
+                $message =
+                    $student->name .
+                    ' belum melakukan scan berangkat.';
+
+                return;
+            }
+
+            if (empty($attendance->check_out)) {
+
+                $attendance->check_out = $now->format('H:i:s');
+                $attendance->note = 'Berangkat dan pulang melalui QR Web';
+                $attendance->save();
+
+                $message =
+                    'Pulang ' . $student->name .
+                    ' tercatat pukul ' .
+                    $attendance->check_out;
+
+                return;
+            }
+
+            $type = 'error';
+
+            $message =
+                'Jam pulang ' . $student->name .
+                ' sudah tercatat pukul ' .
+                $attendance->check_out;
+        });
+
+        return redirect('/absensi-siswa')
+            ->with($type, $message);
+    }
+}
+
+
+========== .\app\Http\Controllers\AttendanceController.php ==========
+<?php
+namespace App\Http\Controllers;
+use App\Models\{Student,Teacher,StudentAttendance,TeacherAttendance,PermissionRequest}; use Illuminate\Http\Request; use Carbon\Carbon;
+class AttendanceController extends Controller {
+public function students(Request $r){$date=$r->date ?: now()->toDateString();$classId=$r->class_id; $students=Student::with('schoolClass.major')->when($classId,fn($q)=>$q->where('class_id',$classId))->get();$rows=$students->map(function($s)use($date){$a=StudentAttendance::firstOrCreate(['student_id'=>$s->id,'date'=>$date],['status'=>'Alfa']);$s->attendance=$a;return $s;});return view('attendance.students',['students'=>$rows,'date'=>$date,'classes'=>\App\Models\SchoolClass::with('major')->get()]);}
+public function teachers(Request $r){$date=$r->date ?: now()->toDateString();$teachers=Teacher::all();$rows=$teachers->map(function($t)use($date){$a=TeacherAttendance::firstOrCreate(['teacher_id'=>$t->id,'date'=>$date],['status'=>'Alfa']);$t->attendance=$a;return $t;});return view('attendance.teachers',['teachers'=>$rows,'date'=>$date]);}
+public function updateStudent(Request $r,StudentAttendance $attendance){$d=$r->validate(['status'=>'required|in:Hadir,Sakit,Izin,Alfa','check_in'=>'nullable','check_out'=>'nullable','note'=>'nullable']);$attendance->update($d);return back()->with('ok','Kehadiran siswa diperbarui.');}
+public function updateTeacher(Request $r,TeacherAttendance $attendance){$d=$r->validate(['status'=>'required|in:Hadir,Sakit,Izin,Alfa','check_in'=>'nullable','check_out'=>'nullable','note'=>'nullable']);$attendance->update($d);return back()->with('ok','Kehadiran guru diperbarui.');}
+public function requests(){return view('attendance.requests',['requests'=>PermissionRequest::with('student.schoolClass')->latest()->paginate(20)]);}
+public function requestReview(Request $r,PermissionRequest $request){$d=$r->validate(['status'=>'required|in:Disetujui,Ditolak','review_note'=>'nullable']);$request->update($d);return back()->with('ok','Pengajuan telah diperbarui.');}
+}
+
+
+========== .\app\Http\Controllers\ReportController.php ==========
+<?php
+namespace App\Http\Controllers;
+use App\Models\{Student,Teacher,SchoolClass,StudentAttendance,TeacherAttendance}; use Illuminate\Http\Request; use Barryvdh\DomPDF\Facade\Pdf; use Carbon\Carbon;
+class ReportController extends Controller { public function index(){return view('reports.index',['classes'=>SchoolClass::with('major')->get()]);}
+public function studentPdf(Request $r){$r->validate(['month'=>'required|date_format:Y-m','class_id'=>'nullable|exists:school_classes,id']);$from=Carbon::createFromFormat('Y-m',$r->month)->startOfMonth();$to=$from->copy()->endOfMonth();$q=Student::with('schoolClass.major')->when($r->class_id,fn($x)=>$x->where('class_id',$r->class_id))->get();$data=$q->map(function($s)use($from,$to){$a=StudentAttendance::where('student_id',$s->id)->whereBetween('date',[$from,$to])->get()->groupBy('status');return ['student'=>$s,'Hadir'=>$a->get('Hadir',collect())->count(),'Sakit'=>$a->get('Sakit',collect())->count(),'Izin'=>$a->get('Izin',collect())->count(),'Alfa'=>$a->get('Alfa',collect())->count()];});return Pdf::loadView('reports.pdf-students',['rows'=>$data,'month'=>$r->month])->download('laporan-absen-siswa-'.$r->month.'.pdf');}
+public function teacherPdf(Request $r){$r->validate(['month'=>'required|date_format:Y-m']);$from=Carbon::createFromFormat('Y-m',$r->month)->startOfMonth();$to=$from->copy()->endOfMonth();$rows=Teacher::all()->map(function($t)use($from,$to){$a=TeacherAttendance::where('teacher_id',$t->id)->whereBetween('date',[$from,$to])->get()->groupBy('status');return ['teacher'=>$t,'Hadir'=>$a->get('Hadir',collect())->count(),'Sakit'=>$a->get('Sakit',collect())->count(),'Izin'=>$a->get('Izin',collect())->count(),'Alfa'=>$a->get('Alfa',collect())->count()];});return Pdf::loadView('reports.pdf-teachers',['rows'=>$rows,'month'=>$r->month])->download('laporan-absen-guru-'.$r->month.'.pdf');}
+}
+
+
+========== .\app\Http\Controllers\SettingsController.php ==========
+<?php
+namespace App\Http\Controllers;
+use App\Models\Setting; use Illuminate\Http\Request; use Illuminate\Support\Facades\Storage;
+class SettingsController extends Controller { public function index(){return view('settings.index',['settings'=>['school_name'=>Setting::getValue('school_name',env('SCHOOL_NAME','SMK 1 Indonesia')),'school_year'=>Setting::getValue('school_year',env('SCHOOL_YEAR','2024/2025')),'copyright'=>Setting::getValue('copyright',env('SCHOOL_COPYRIGHT','Â© 2025 All rights reserved.')),'logo'=>Setting::getValue('logo')]]);} public function update(Request $r){$d=$r->validate(['school_name'=>'required','school_year'=>'required','copyright'=>'required','logo'=>'nullable|image|mimes:png,jpg,jpeg,gif,svg|max:2048']);foreach(['school_name','school_year','copyright'] as $k)Setting::setValue($k,$d[$k]);if($r->hasFile('logo')){$path=$r->file('logo')->store('school','public');Setting::setValue('logo',$path);}return back()->with('ok','Pengaturan berhasil disimpan.');}}
+
+
+========== .\app\Models\StudentAttendance.php ==========
+<?php
+namespace App\Models;
+use Illuminate\Database\Eloquent\Model;
+class StudentAttendance extends Model
+{
+    protected $fillable=['student_id','date','status','check_in','check_out','note'];
+    protected $casts=['date'=>'date'];
+    public function student(){return $this->belongsTo(Student::class);}
+}
+
+
+========== .\app\Models\TeacherAttendance.php ==========
+<?php
+namespace App\Models;
+use Illuminate\Database\Eloquent\Model;
+class TeacherAttendance extends Model
+{
+    protected $fillable=['teacher_id','date','status','check_in','check_out','note'];
+    protected $casts=['date'=>'date'];
+    public function teacher(){return $this->belongsTo(Teacher::class);}
+}
+
+
+========== .\app\Models\PermissionRequest.php ==========
+<?php
+namespace App\Models;
+use Illuminate\Database\Eloquent\Model;
+class PermissionRequest extends Model
+{
+    protected $fillable=['student_id','date_from','date_to','type','reason','status','review_note'];
+    protected $casts=['date_from'=>'date','date_to'=>'date'];
+    public function student(){return $this->belongsTo(Student::class);}
+}
+
+
+========== .\app\Models\Setting.php ==========
+<?php
+namespace App\Models;
+use Illuminate\Database\Eloquent\Model;
+class Setting extends Model
+{
+    protected $fillable=['key','value'];
+    public static function getValue(string $key, $default=null){ return static::where('key',$key)->value('value') ?? $default; }
+    public static function setValue(string $key, $value): void { static::updateOrCreate(['key'=>$key],['value'=>$value]); }
+}
+
+
+========== .\app\Models\Teacher.php ==========
+<?php
+namespace App\Models;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+class Teacher extends Model
+{
+    protected $fillable=['nuptk','name','gender','phone','address'];
+    public function classes(): HasMany { return $this->hasMany(SchoolClass::class,'teacher_id'); }
+    public function attendances(): HasMany { return $this->hasMany(TeacherAttendance::class); }
+    public function user() { return $this->hasOne(User::class,'guru_id'); }
+}
+
+
